@@ -1,0 +1,551 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+from datetime import date, time
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+from ultralytics import YOLO
+
+from traffic_survey.exporter import TYPE_LABELS, create_filled_workbook
+from traffic_survey.vision import analyze_video, inspect_video
+
+
+st.set_page_config(
+    page_title="道路交通视频调查",
+    page_icon=":material/traffic:",
+    layout="wide",
+)
+
+TYPE_CHOICES = {
+    "主要交叉口": "major_intersection",
+    "次要交叉口": "minor_intersection",
+    "主要路段": "major_road",
+    "次要路段": "minor_road",
+}
+VEHICLE_TYPES = ["小汽车", "公交车", "货车", "其他"]
+TRACKERS = {"ByteTrack（遮挡较少、速度优先）": "bytetrack.yaml", "BoT-SORT（适合有一定遮挡）": "botsort.yaml"}
+
+
+@st.cache_resource(show_spinner="载入车辆识别模型…")
+def load_detector(model_name: str) -> Any:
+    return YOLO(model_name)
+
+
+def inspect_upload(data: bytes, filename: str) -> dict[str, Any]:
+    suffix = Path(filename).suffix or ".mp4"
+    with tempfile.TemporaryDirectory(prefix="traffic-meta-") as temp_dir:
+        video_path = Path(temp_dir) / f"upload{suffix}"
+        video_path.write_bytes(data)
+        return inspect_video(video_path)
+
+
+def line_records(frame: pd.DataFrame, line_type: str) -> list[dict[str, Any]]:
+    output = []
+    for row in frame.to_dict(orient="records"):
+        if not row.get("启用", False):
+            continue
+        coords = [row.get(name, 0) for name in ("x1%", "y1%", "x2%", "y2%")]
+        if any(pd.isna(value) for value in coords):
+            continue
+        x1, y1, x2, y2 = [float(value) / 100 for value in coords]
+        if abs(x2 - x1) + abs(y2 - y1) < 0.01:
+            continue
+        output.append(
+            {
+                "line_id": str(row["线ID"]),
+                "label": str(row.get("标记") or f"{row.get('进口方向', '')}-{row.get('转向', '')}"),
+                "approach": str(row.get("进口方向") or ""),
+                "movement": str(row.get("转向") or ""),
+                "survey_direction": str(row.get("方向") or ""),
+                "lane": str(row.get("车道") or ""),
+                "enabled": True,
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "type": line_type,
+            }
+        )
+    return output
+
+
+def speed_pair(pair_id: str, label: str, frame: pd.DataFrame, distance_m: float) -> dict[str, Any] | None:
+    rows = {str(row["线ID"]): row for row in frame.to_dict(orient="records")}
+    a = rows.get(f"{pair_id}_A")
+    b = rows.get(f"{pair_id}_B")
+    if not a or not b or not a.get("启用") or not b.get("启用") or distance_m <= 0:
+        return None
+
+    def normalized(row: dict[str, Any]) -> dict[str, float]:
+        return {key: float(row[column]) / 100 for key, column in zip(("x1", "y1", "x2", "y2"), ("x1%", "y1%", "x2%", "y2%"))}
+
+    return {
+        "pair_id": pair_id,
+        "label": label,
+        "distance_m": float(distance_m),
+        "line_a": normalized(a),
+        "line_b": normalized(b),
+    }
+
+
+def make_fingerprint(video_hash: str, kind: str, model_name: str, tracker_name: str, clip_start: float, clip_end: float, lines: list[dict[str, Any]], pairs: list[dict[str, Any]], density_roi: dict[str, float] | None) -> str:
+    payload = {
+        "video": video_hash,
+        "type": kind,
+        "model": model_name,
+        "tracker": tracker_name,
+        "clip_start": clip_start,
+        "clip_end": clip_end,
+        "lines": lines,
+        "pairs": pairs,
+        "density_roi": density_roi,
+    }
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+st.title("道路交通视频调查")
+st.write("上传固定机位视频，选择调查类型，核对识别结果，再导出一个包含对应模板的 Excel 工作簿。")
+st.caption("当前程序使用 YOLO26 车辆检测与 ByteTrack / BoT-SORT 轨迹跟踪。检测分数用于提示复核，不是识别准确率保证。")
+
+with st.container(border=True):
+    left, right = st.columns([1, 1], vertical_alignment="center")
+    with left:
+        type_label = st.selectbox("调查类型", list(TYPE_CHOICES), key="survey_kind")
+    kind = TYPE_CHOICES[type_label]
+    with right:
+        st.markdown(f"**本类型指标**：{TYPE_LABELS[kind]}")
+        if kind == "major_intersection":
+            st.caption("交通量按方向、转向和车型统计；延误与信号通行能力需要对应样本及信号周期数据。")
+        elif kind == "minor_intersection":
+            st.caption("交通量按 10 分钟记录；可按进口方向和转向配置计数线。")
+        elif kind == "major_road":
+            st.caption("目标 1 小时；短视频可选择对交通量扩样，估算会单独标注。")
+        else:
+            st.caption("按 10 分钟统计交通量，并按标定距离计算地点车速和区间车速。")
+
+uploaded = st.file_uploader(
+    "上传交通调查视频",
+    type=["mp4", "mov", "avi", "mkv", "m4v"],
+    max_upload_size=300,
+    help="固定机位、画面清晰、车辆轨迹无遮挡的视频更适合统计。当前上限为 300 MB。",
+)
+
+meta = None
+video_bytes = None
+video_hash = ""
+if uploaded is not None:
+    video_bytes = uploaded.getvalue()
+    video_hash = hashlib.sha256(video_bytes).hexdigest()
+    try:
+        meta = inspect_upload(video_bytes, uploaded.name)
+    except Exception as exc:
+        st.error(str(exc), icon=":material/error:")
+
+if meta:
+    mins = meta["duration_seconds"] / 60
+    st.image(meta["preview"], caption="视频首帧。下方坐标以画面宽、高百分比填写。", alt="上传视频首帧", width=640)
+    duration_col, fps_col, size_col = st.columns(3)
+    duration_col.metric("视频时长", f"{mins:.2f} 分钟")
+    fps_col.metric("帧率", f"{meta['fps']:.2f} fps")
+    size_col.metric("画面尺寸", f"{meta['width']} × {meta['height']}")
+
+    target_minutes = 60 if kind in ("major_intersection", "major_road") else 10
+    with st.form("survey_details", border=True):
+        st.subheader("调查信息")
+        c1, c2, c3 = st.columns(3)
+        site = c1.text_input("调查地点", placeholder="例如：某路口 / 某路段")
+        survey_date = c2.date_input("调查日期", value=date.today())
+        peak = c3.selectbox("调查时段", ["早高峰", "晚高峰", "平峰", "其他"])
+        c4, c5, c6 = st.columns(3)
+        default_start = time(17, 30) if peak == "晚高峰" else time(7, 30)
+        default_end = time(18, 30) if peak == "晚高峰" and target_minutes == 60 else time(17, 40) if peak == "晚高峰" else time(8, 30) if target_minutes == 60 else time(7, 40)
+        start_time = c4.time_input("调查开始时间", value=default_start)
+        end_time = c5.time_input("调查结束时间", value=default_end)
+        model_label = c6.selectbox("识别模型", ["YOLO26s（较快）", "YOLO26m（识别优先）"])
+        c7, c8 = st.columns(2)
+        tracker_label = c7.selectbox("轨迹跟踪器", list(TRACKERS))
+        confidence_threshold = c8.slider("单帧检测阈值", min_value=0.10, max_value=0.80, value=0.25, step=0.05)
+
+        st.subheader("视频片段")
+        c9, c10 = st.columns(2)
+        clip_start = c9.number_input("从上传视频第几秒开始", min_value=0.0, max_value=float(meta["duration_seconds"]), value=0.0, step=5.0)
+        available_minutes = max(0.1, (meta["duration_seconds"] - clip_start) / 60)
+        analysis_limit_minutes = min(float(target_minutes), available_minutes)
+        default_minutes = analysis_limit_minutes
+        analysis_minutes = c10.number_input(
+            "分析时长（分钟）",
+            min_value=0.1,
+            max_value=float(analysis_limit_minutes),
+            value=float(default_minutes),
+            step=1.0,
+        )
+        st.caption(f"本类型要求的统计时长为 {target_minutes} 分钟。视频实际时长 {mins:.2f} 分钟；分析片段超过视频范围时会自动截到视频末尾。")
+        submitted = st.form_submit_button("保存调查信息", type="primary", icon=":material/save:")
+
+    if submitted:
+        st.session_state["survey_form"] = {
+            "site": site,
+            "date": survey_date,
+            "peak": peak,
+            "start_time": start_time,
+            "end_time": end_time,
+            "model_name": "yolo26s.pt" if model_label.startswith("YOLO26s") else "yolo26m.pt",
+            "model_label": model_label,
+            "tracker_name": TRACKERS[tracker_label],
+            "tracker_label": tracker_label,
+            "confidence_threshold": float(confidence_threshold),
+            "clip_start": float(clip_start),
+            "analysis_minutes": float(analysis_minutes),
+            "target_minutes": target_minutes,
+            "kind": kind,
+        }
+
+    survey = st.session_state.get("survey_form")
+    if survey and survey.get("kind") != kind:
+        survey = None
+    if survey:
+        st.subheader("标定识别区域")
+        st.caption("先根据首帧位置填写计数线。坐标范围为 0–100；如线路配置不确定，先用短片段人工核对结果。")
+
+        movement_frame = None
+        road_frame = None
+        roi = None
+        if kind in ("major_intersection", "minor_intersection"):
+            movement_rows = [
+                {"启用": False, "线ID": f"m{index:02d}", "进口方向": approach, "转向": movement, "x1%": 0.0, "y1%": 0.0, "x2%": 0.0, "y2%": 0.0}
+                for index, (approach, movement) in enumerate(
+                    [(a, m) for a in ["北进口", "南进口", "东进口", "西进口"] for m in ["左转", "直行", "右转"]], start=1
+                )
+            ]
+            movement_frame = st.data_editor(
+                pd.DataFrame(movement_rows),
+                hide_index=True,
+                num_rows="fixed",
+                disabled=["线ID", "进口方向", "转向"],
+                column_config={
+                    "启用": st.column_config.CheckboxColumn("启用", help="开启此进口方向/转向的计数线"),
+                    "x1%": st.column_config.NumberColumn("x1%", min_value=0, max_value=100, step=1),
+                    "y1%": st.column_config.NumberColumn("y1%", min_value=0, max_value=100, step=1),
+                    "x2%": st.column_config.NumberColumn("x2%", min_value=0, max_value=100, step=1),
+                    "y2%": st.column_config.NumberColumn("y2%", min_value=0, max_value=100, step=1),
+                },
+                key=f"movement_lines_{kind}",
+                alt="交叉口进口方向、转向和计数线坐标",
+            )
+        else:
+            if kind == "minor_road":
+                st.caption("次要路段按10分钟调查：请给实际存在的每条车道启用一条计数线，并在首帧中把线放在对应车道内；结果会按方向、车道和车型分别列出。")
+            road_rows = []
+            if kind == "minor_road":
+                lane_col1, lane_col2 = st.columns(2)
+                positive_lane_count = lane_col1.number_input("正向车道数", min_value=1, max_value=8, value=2, step=1)
+                negative_lane_count = lane_col2.number_input("反向车道数", min_value=1, max_value=8, value=2, step=1)
+                for direction, lane_count in (("正向", positive_lane_count), ("反向", negative_lane_count)):
+                    for lane_number in range(1, int(lane_count) + 1):
+                        lane_label = f"{direction}车道{lane_number}"
+                        road_rows.append(
+                            {
+                                "启用": False,
+                                "线ID": f"lane_{direction}_{lane_number}",
+                                "标记": lane_label,
+                                "方向": direction,
+                                "车道": lane_label,
+                                "x1%": 0.0,
+                                "y1%": 0.0,
+                                "x2%": 0.0,
+                                "y2%": 0.0,
+                            }
+                        )
+            else:
+                road_rows.append(
+                    {"启用": True, "线ID": "count", "标记": "交通量计数线", "方向": "", "车道": "", "x1%": 10.0, "y1%": 50.0, "x2%": 90.0, "y2%": 50.0}
+                )
+            road_rows.extend(
+                [
+                    {"启用": False, "线ID": "spot_A", "标记": "地点车速 A 线", "方向": "", "车道": "", "x1%": 10.0, "y1%": 42.0, "x2%": 90.0, "y2%": 42.0},
+                    {"启用": False, "线ID": "spot_B", "标记": "地点车速 B 线", "方向": "", "车道": "", "x1%": 10.0, "y1%": 48.0, "x2%": 90.0, "y2%": 48.0},
+                    {"启用": False, "线ID": "section_A", "标记": "区间车速 A 线", "方向": "", "车道": "", "x1%": 10.0, "y1%": 35.0, "x2%": 90.0, "y2%": 35.0},
+                    {"启用": False, "线ID": "section_B", "标记": "区间车速 B 线", "方向": "", "车道": "", "x1%": 10.0, "y1%": 65.0, "x2%": 90.0, "y2%": 65.0},
+                ]
+            )
+            road_frame = st.data_editor(
+                pd.DataFrame(road_rows),
+                hide_index=True,
+                num_rows="fixed",
+                disabled=["线ID", "标记", "车道"],
+                column_config={
+                    "启用": st.column_config.CheckboxColumn("启用"),
+                    "方向": st.column_config.SelectboxColumn("方向", options=["", "正向", "反向"]),
+                    "x1%": st.column_config.NumberColumn("x1%", min_value=0, max_value=100, step=1),
+                    "y1%": st.column_config.NumberColumn("y1%", min_value=0, max_value=100, step=1),
+                    "x2%": st.column_config.NumberColumn("x2%", min_value=0, max_value=100, step=1),
+                    "y2%": st.column_config.NumberColumn("y2%", min_value=0, max_value=100, step=1),
+                },
+                key=f"road_lines_{kind}",
+                alt="路段交通量、地点车速和区间车速的标定线",
+            )
+            d1, d2, d3 = st.columns(3)
+            spot_distance = d1.number_input("地点车速 A/B 线间距（米）", min_value=0.0, value=20.0, step=1.0)
+            section_distance = d2.number_input("区间车速 A/B 线间距（米）", min_value=0.0, value=100.0, step=5.0)
+            density_length = d3.number_input("密度观测区长度（米）", min_value=0.0, value=0.0, step=5.0)
+            density_enabled = st.checkbox("启用密度观测范围", value=False)
+            if density_enabled:
+                r1, r2, r3, r4 = st.columns(4)
+                roi = {
+                    "x1": r1.number_input("范围 x1%", min_value=0.0, max_value=100.0, value=20.0),
+                    "y1": r2.number_input("范围 y1%", min_value=0.0, max_value=100.0, value=35.0),
+                    "x2": r3.number_input("范围 x2%", min_value=0.0, max_value=100.0, value=80.0),
+                    "y2": r4.number_input("范围 y2%", min_value=0.0, max_value=100.0, value=70.0),
+                }
+            else:
+                roi = None
+
+        supplement_label = st.selectbox(
+            "识别后是否补齐缺失数据？",
+            ["请选择", "不需要，只导出识别到的结果", "需要，按规则补充并标明估算"],
+            index=0,
+            help="主要路段仅对至少10分钟的实测交通量做小时估算；延误、速度和通行能力不会用交通量系数代替。",
+        )
+        positive_direction = "方向一"
+        negative_direction = "方向二"
+        if kind in ("major_road", "minor_road"):
+            d1, d2 = st.columns(2)
+            positive_direction = d1.text_input("计数线正向对应", value="方向一")
+            negative_direction = d2.text_input("计数线反向对应", value="方向二")
+        saturated = False
+        baseline_seconds = None
+        if kind == "major_road":
+            saturated = st.checkbox("确认所分析片段的车头时距样本均来自连续饱和排队放行", value=False, help="只有确认后，程序才按 Q=3600/平均饱和车头时距计算路段通行能力。")
+            capacity_direction = st.selectbox(
+                "通行能力计算方向",
+                ["正向", "反向"],
+                format_func=lambda value: f"{value}（{positive_direction if value == '正向' else negative_direction}）",
+                help="双向交通要分方向计算，不能把两个方向的车头时距混合。",
+            )
+            baseline_value = st.number_input("计算方向的平峰基准行程时间（秒；无数据可留 0）", min_value=0.0, value=0.0, step=1.0)
+            baseline_seconds = float(baseline_value) if baseline_value > 0 else None
+        else:
+            capacity_direction = "正向"
+
+        geometry_lines = line_records(movement_frame, "movement") if movement_frame is not None else line_records(road_frame, "road")
+        count_lines = geometry_lines if movement_frame is not None else [
+            line for line in geometry_lines
+            if line["line_id"] == "count" or line["line_id"].startswith("lane_")
+        ]
+        speed_pairs = []
+        if road_frame is not None:
+            spot = speed_pair("spot", "地点车速", road_frame, float(spot_distance))
+            section = speed_pair("section", "区间车速", road_frame, float(section_distance))
+            speed_pairs = [pair for pair in (spot, section) if pair]
+        clip_start_seconds = float(survey["clip_start"])
+        clip_end_seconds = min(meta["duration_seconds"], clip_start_seconds + float(survey["analysis_minutes"]) * 60)
+        fingerprint = make_fingerprint(video_hash, kind, survey["model_name"], survey["tracker_name"], clip_start_seconds, clip_end_seconds, count_lines, speed_pairs, roi)
+
+        if st.button("开始识别视频", type="primary", icon=":material/analytics:", width="stretch"):
+            if supplement_label == "请选择":
+                st.error("请先选择是否补齐缺失数据。")
+            elif not count_lines:
+                st.error("请至少启用一条有效计数线。")
+            elif kind == "minor_road" and any(not line.get("survey_direction") or not line.get("lane") for line in count_lines):
+                st.error("次要路段的每条计数线都要指定方向和车道。")
+            elif clip_end_seconds <= clip_start_seconds:
+                st.error("分析片段长度必须大于 0。")
+            else:
+                st.session_state.pop("export_bytes", None)
+                st.session_state.pop("export_name", None)
+                with st.status("正在分析视频", expanded=True) as status:
+                    try:
+                        model = load_detector(survey["model_name"])
+                        progress = st.progress(0.0, text="准备视频帧…")
+                        with tempfile.TemporaryDirectory(prefix="traffic-process-") as temp_dir:
+                            suffix = Path(uploaded.name).suffix or ".mp4"
+                            video_path = Path(temp_dir) / f"upload{suffix}"
+                            video_path.write_bytes(video_bytes)
+
+                            def update_progress(current: int, total: int) -> None:
+                                if total > 0:
+                                    progress.progress(min(current / total, 0.99), text=f"已处理 {current:,} / {total:,} 帧")
+
+                            analysis = analyze_video(
+                                video_path=video_path,
+                                model=model,
+                                metadata=meta,
+                                count_lines=count_lines,
+                                speed_pairs=speed_pairs,
+                                density_roi=({key: value / 100 for key, value in roi.items()} if roi else None),
+                                confidence_threshold=survey["confidence_threshold"],
+                                tracker_name=survey["tracker_name"],
+                                progress_callback=update_progress,
+                                clip_start_seconds=clip_start_seconds,
+                                clip_end_seconds=clip_end_seconds,
+                            )
+                        progress.progress(1.0, text="分析完成")
+                        status.update(label="分析完成", state="complete", expanded=False)
+
+                        review_events = analysis["events"]
+                        survey_output = {
+                            **survey,
+                            "site": site or survey.get("site", ""),
+                            "date": survey_date,
+                            "peak": peak,
+                            "start_time": start_time,
+                            "end_time": end_time,
+                            "model_name": survey["model_name"],
+                            "tracker_name": survey["tracker_name"],
+                            "positive_direction": positive_direction,
+                            "negative_direction": negative_direction,
+                            "capacity_direction": capacity_direction,
+                        }
+                        st.session_state["analysis_bundle"] = {
+                            "fingerprint": fingerprint,
+                            "video_hash": video_hash,
+                            "kind": kind,
+                            "analysis": analysis,
+                            "survey": survey_output,
+                            "supplement": supplement_label == "需要，按规则补充并标明估算",
+                            "density_length": float(density_length) if kind in ("major_road", "minor_road") else 0.0,
+                            "saturated": saturated,
+                            "baseline_seconds": baseline_seconds,
+                            "movement_lines": count_lines,
+                            "speed_pairs": speed_pairs,
+                        }
+                    except Exception as exc:
+                        status.update(label="识别失败", state="error", expanded=True)
+                        st.exception(exc)
+
+        bundle = st.session_state.get("analysis_bundle")
+        if bundle and bundle.get("fingerprint") == fingerprint:
+            analysis = bundle["analysis"]
+            st.subheader("识别结果")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("计数线通过记录", f"{len(analysis['events']):,}")
+            c2.metric("可计算速度样本", f"{len(analysis['speeds']):,}")
+            c3.metric("低置信度待复核", f"{sum(1 for e in analysis['events'] if e.get('low_confidence')):,}")
+            if analysis["events"]:
+                counts = pd.DataFrame(analysis["events"]).groupby(
+                    ["line_label", "approach", "movement", "lane", "survey_direction", "vehicle_type", "direction"], dropna=False
+                ).size().reset_index(name="车辆数")
+                st.dataframe(counts, hide_index=True, alt="按计数线、方向和车型汇总的识别结果")
+
+                editable_rows = []
+                for index, event in enumerate(analysis["events"][:1000]):
+                    elapsed = float(event["second"])
+                    editable_rows.append(
+                        {
+                            "记录号": index,
+                            "视频时间（秒）": round(elapsed, 2),
+                            "进口方向": event.get("approach", ""),
+                            "转向": event.get("movement", ""),
+                            "车道": event.get("lane", ""),
+                            "车型": event.get("vehicle_type", "其他"),
+                            "通过方向": event.get("direction", ""),
+                            "轨迹编号": f"轨迹-{int(event['track_id']):05d}",
+                            "检测分数": round(float(event.get("average_score", 0)), 3),
+                            "类别一致度": round(float(event.get("class_consistency", 0)), 3),
+                            "复核": "待复核" if event.get("low_confidence") else "",
+                        }
+                    )
+                if len(analysis["events"]) > 1000:
+                    st.caption("复核表最多显示前 1,000 条；全部记录仍写入 Excel。")
+                disabled_review_columns = ["记录号", "视频时间（秒）", "车道", "轨迹编号", "检测分数", "类别一致度", "复核"]
+                if kind == "minor_road":
+                    disabled_review_columns.append("通过方向")
+                review_frame = st.data_editor(
+                    pd.DataFrame(editable_rows),
+                    hide_index=True,
+                    disabled=disabled_review_columns,
+                    column_order=["视频时间（秒）", "进口方向", "转向", "车道", "车型", "通过方向", "轨迹编号", "检测分数", "类别一致度", "复核"],
+                    column_config={
+                        "车型": st.column_config.SelectboxColumn("车型", options=VEHICLE_TYPES),
+                        "通过方向": st.column_config.SelectboxColumn("通过方向", options=["正向", "反向", positive_direction, negative_direction]),
+                        "检测分数": st.column_config.NumberColumn("检测分数", format="%.3f"),
+                        "类别一致度": st.column_config.NumberColumn("类别一致度", format="%.3f"),
+                    },
+                    key=f"review_{fingerprint}",
+                    alt="可修正车型、方向、进口方向和转向的识别记录，车道来源于计数线标定",
+                )
+                reviewed_events = list(analysis["events"])
+                for row in review_frame.to_dict(orient="records"):
+                    index = int(row["记录号"])
+                    if index < len(reviewed_events):
+                        reviewed_events[index] = {
+                            **reviewed_events[index],
+                            "approach": str(row.get("进口方向", "")),
+                            "movement": str(row.get("转向", "")),
+                            "vehicle_type": str(row.get("车型", "其他")),
+                            "direction": str(row.get("通过方向", "")),
+                        }
+            else:
+                reviewed_events = []
+                st.warning("没有检测到可追踪的车辆跨线记录。请检查摄像角度和计数线位置。")
+
+            current_supplement = supplement_label == "需要，按规则补充并标明估算"
+            if current_supplement:
+                st.info("缺项补充已开启。只有允许说明依据的项目会补充；主要路段的短视频只对交通量扩样。", title="补缺规则")
+            else:
+                st.info("按你的选择，仅导出识别结果和可由视频直接计算的指标，不进行扩样或估算。", title="补缺规则")
+
+            if st.button("生成单个 Excel 工作簿", type="primary", icon=":material/download:"):
+                try:
+                    export_analysis = {**analysis, "events": reviewed_events}
+                    export_analysis["count_lines"] = bundle.get("movement_lines", [])
+                    export_survey = {
+                        **bundle["survey"],
+                        "site": site or bundle["survey"].get("site", ""),
+                        "date": survey_date,
+                        "peak": peak,
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "positive_direction": positive_direction,
+                        "negative_direction": negative_direction,
+                        "capacity_direction": capacity_direction,
+                    }
+                    xlsx_bytes = create_filled_workbook(
+                        kind=bundle["kind"],
+                        survey=export_survey,
+                        analysis=export_analysis,
+                        supplement=current_supplement,
+                        density_length_m=float(density_length) if kind in ("major_road", "minor_road") else 0.0,
+                        saturated_flow_confirmed=bool(saturated),
+                        capacity_direction=export_survey.get("capacity_direction", "正向"),
+                        spot_distance_m=float(spot_distance) if kind in ("major_road", "minor_road") else 20.0,
+                        section_distance_m=float(section_distance) if kind in ("major_road", "minor_road") else 100.0,
+                        free_flow_baseline_seconds=baseline_seconds,
+                    )
+                    st.session_state["export_bytes"] = xlsx_bytes
+                    st.session_state["export_name"] = f"{TYPE_LABELS[kind]}_交通调查结果.xlsx"
+                except Exception as exc:
+                    st.error(f"Excel 生成失败：{exc}")
+            if st.session_state.get("export_bytes") and st.session_state.get("export_name"):
+                st.download_button(
+                    "下载 Excel",
+                    data=st.session_state["export_bytes"],
+                    file_name=st.session_state["export_name"],
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    icon=":material/download:",
+                    width="stretch",
+                )
+
+    else:
+        st.info("先填写调查地点、日期、早晚高峰和起止时间，再开始视频识别。", icon=":material/info:")
+else:
+    st.info("请先上传视频。系统会读取实际时长，再询问是否补齐缺失指标。", icon=":material/upload:")
+
+with st.expander("指标和识别限制", icon=":material/info:"):
+    st.markdown(
+        """
+        - 交通量：按跟踪目标穿越计数线统计；交叉口需要为每个进口方向和转向分别标定计数线。
+        - 车速：需要在画面中标定 A/B 两条线并输入实测间距。地点车速建议按课件布设 15–20 米。
+        - 路段通行能力：按用户提供的课件公式 `Q = 3600 / 平均饱和车头时距`；必须确认样本处于连续饱和放行状态。
+        - 交叉口延误与交叉口通行能力：需要课件指定的延误公式、信号周期、有效绿灯时间和有效饱和周期。缺少时会留空并说明。
+        - 路段行程延误：需要同一路段的平峰基准行程时间。车牌不写入输出，Excel 使用临时轨迹编号。
+        - 检测模型在通用车辆类别上预训练；不同视角、夜间、遮挡和车型口径仍需用实际视频人工核对。
+        """
+    )
+
