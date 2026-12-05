@@ -53,13 +53,12 @@ def _copy_sheet(source: Any, target: Any) -> None:
         for cell in row:
             new_cell = target.cell(row=cell.row, column=cell.column, value=cell.value)
             if cell.has_style:
-                new_cell._style = copy(cell._style)
-            if cell.number_format:
-                new_cell.number_format = cell.number_format
-            if cell.alignment:
+                new_cell.font = copy(cell.font)
+                new_cell.fill = copy(cell.fill)
+                new_cell.border = copy(cell.border)
                 new_cell.alignment = copy(cell.alignment)
-            if cell.protection:
                 new_cell.protection = copy(cell.protection)
+                new_cell.number_format = cell.number_format
             if cell.hyperlink:
                 new_cell._hyperlink = copy(cell.hyperlink)
             if cell.comment:
