@@ -1,5 +1,5 @@
 [server]
-maxUploadSize = 300
+maxUploadSize = 1500
 headless = true
 
 [theme]
