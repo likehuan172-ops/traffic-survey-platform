@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import tempfile
+import uuid
 from datetime import date, time
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,8 @@ TYPE_CHOICES = {
 }
 VEHICLE_TYPES = ["小汽车", "公交车", "货车", "其他"]
 TRACKERS = {"ByteTrack（遮挡较少、速度优先）": "bytetrack.yaml", "BoT-SORT（适合有一定遮挡）": "botsort.yaml"}
+UPLOAD_LIMIT_MB = 1500
+UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 
 
 @st.cache_resource(show_spinner="载入车辆识别模型…")
@@ -36,12 +40,52 @@ def load_detector(model_name: str) -> Any:
     return YOLO(model_name)
 
 
-def inspect_upload(data: bytes, filename: str) -> dict[str, Any]:
-    suffix = Path(filename).suffix or ".mp4"
-    with tempfile.TemporaryDirectory(prefix="traffic-meta-") as temp_dir:
-        video_path = Path(temp_dir) / f"upload{suffix}"
-        video_path.write_bytes(data)
-        return inspect_video(video_path)
+def cleanup_staged_upload() -> None:
+    temp_dir = st.session_state.pop("_traffic_upload_temp_dir", None)
+    st.session_state.pop("_traffic_upload_video_path", None)
+    st.session_state.pop("_traffic_upload_signature", None)
+    if temp_dir:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def stage_uploaded_video(uploaded: Any) -> tuple[Path, dict[str, Any], str, bool]:
+    signature = (getattr(uploaded, "file_id", None), uploaded.name, int(uploaded.size))
+    existing_path = st.session_state.get("_traffic_upload_video_path")
+    if (
+        signature == st.session_state.get("_traffic_upload_signature")
+        and existing_path
+        and Path(existing_path).is_file()
+    ):
+        return Path(existing_path), st.session_state["_traffic_upload_meta"], st.session_state["_traffic_upload_hash"], False
+
+    cleanup_staged_upload()
+    st.session_state.pop("analysis_bundle", None)
+    st.session_state.pop("export_bytes", None)
+    st.session_state.pop("export_name", None)
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="traffic-upload-"))
+    video_path = temp_dir / f"upload{Path(uploaded.name).suffix or '.mp4'}"
+    digest = hashlib.sha256()
+    try:
+        uploaded.seek(0)
+        with video_path.open("wb") as destination:
+            while chunk := uploaded.read(UPLOAD_CHUNK_BYTES):
+                destination.write(chunk)
+                digest.update(chunk)
+        uploaded.seek(0)
+        meta = inspect_video(video_path)
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        uploaded.seek(0)
+        raise
+
+    video_hash = digest.hexdigest()
+    st.session_state["_traffic_upload_signature"] = signature
+    st.session_state["_traffic_upload_temp_dir"] = str(temp_dir)
+    st.session_state["_traffic_upload_video_path"] = str(video_path)
+    st.session_state["_traffic_upload_meta"] = meta
+    st.session_state["_traffic_upload_hash"] = video_hash
+    return video_path, meta, video_hash, True
 
 
 def line_records(frame: pd.DataFrame, line_type: str) -> list[dict[str, Any]]:
@@ -128,23 +172,39 @@ with st.container(border=True):
         else:
             st.caption("按 10 分钟统计交通量，并按标定距离计算地点车速和区间车速。")
 
+if "_traffic_upload_widget_key" not in st.session_state:
+    st.session_state["_traffic_upload_widget_key"] = uuid.uuid4().hex
+if st.session_state.pop("_traffic_upload_reset_pending", False):
+    st.session_state["_traffic_upload_widget_key"] = uuid.uuid4().hex
+
 uploaded = st.file_uploader(
     "上传交通调查视频",
     type=["mp4", "mov", "avi", "mkv", "m4v"],
-    max_upload_size=300,
-    help="固定机位、画面清晰、车辆轨迹无遮挡的视频更适合统计。当前上限为 300 MB。",
+    max_upload_size=UPLOAD_LIMIT_MB,
+    key=st.session_state["_traffic_upload_widget_key"],
+    help="固定机位、画面清晰、车辆轨迹无遮挡的视频更适合统计。单文件上限为 1,500 MB；上传数据暂用云端内存，识别完成后会清除视频。",
 )
 
 meta = None
-video_bytes = None
 video_hash = ""
+video_path = None
 if uploaded is not None:
-    video_bytes = uploaded.getvalue()
-    video_hash = hashlib.sha256(video_bytes).hexdigest()
+    if uploaded.size >= 900 * 1024 * 1024:
+        st.warning("大视频会占用云端内存。Community Cloud 的资源有限，约 1.2 GB 的视频可能触发内存限制；若部署实例重启，需要改用独立处理后端。")
     try:
-        meta = inspect_upload(video_bytes, uploaded.name)
+        video_path, meta, video_hash, changed = stage_uploaded_video(uploaded)
+        st.session_state["_traffic_saved_meta"] = meta
+        st.session_state["_traffic_saved_hash"] = video_hash
     except Exception as exc:
+        cleanup_staged_upload()
         st.error(str(exc), icon=":material/error:")
+elif st.session_state.get("analysis_bundle"):
+    meta = st.session_state.get("_traffic_saved_meta")
+    video_hash = st.session_state.get("_traffic_saved_hash", "")
+else:
+    cleanup_staged_upload()
+    st.session_state.pop("_traffic_saved_meta", None)
+    st.session_state.pop("_traffic_saved_hash", None)
 
 if meta:
     mins = meta["duration_seconds"] / 60
@@ -346,7 +406,10 @@ if meta:
         clip_end_seconds = min(meta["duration_seconds"], clip_start_seconds + float(survey["analysis_minutes"]) * 60)
         fingerprint = make_fingerprint(video_hash, kind, survey["model_name"], survey["tracker_name"], clip_start_seconds, clip_end_seconds, count_lines, speed_pairs, roi)
 
-        if st.button("开始识别视频", type="primary", icon=":material/analytics:", width="stretch"):
+        if uploaded is None:
+            st.caption("识别完成后，视频已从云端临时目录和上传控件中清除；当前识别结果仍可查看和导出。")
+
+        if st.button("开始识别视频", type="primary", icon=":material/analytics:", width="stretch", disabled=uploaded is None):
             if supplement_label == "请选择":
                 st.error("请先选择是否补齐缺失数据。")
             elif not count_lines:
@@ -358,32 +421,31 @@ if meta:
             else:
                 st.session_state.pop("export_bytes", None)
                 st.session_state.pop("export_name", None)
+                analysis_completed = False
                 with st.status("正在分析视频", expanded=True) as status:
                     try:
+                        if video_path is None or not Path(video_path).is_file():
+                            raise ValueError("视频临时文件已清理，请重新上传后再识别。")
                         model = load_detector(survey["model_name"])
                         progress = st.progress(0.0, text="准备视频帧…")
-                        with tempfile.TemporaryDirectory(prefix="traffic-process-") as temp_dir:
-                            suffix = Path(uploaded.name).suffix or ".mp4"
-                            video_path = Path(temp_dir) / f"upload{suffix}"
-                            video_path.write_bytes(video_bytes)
 
-                            def update_progress(current: int, total: int) -> None:
-                                if total > 0:
-                                    progress.progress(min(current / total, 0.99), text=f"已处理 {current:,} / {total:,} 帧")
+                        def update_progress(current: int, total: int) -> None:
+                            if total > 0:
+                                progress.progress(min(current / total, 0.99), text=f"已处理 {current:,} / {total:,} 帧")
 
-                            analysis = analyze_video(
-                                video_path=video_path,
-                                model=model,
-                                metadata=meta,
-                                count_lines=count_lines,
-                                speed_pairs=speed_pairs,
-                                density_roi=({key: value / 100 for key, value in roi.items()} if roi else None),
-                                confidence_threshold=survey["confidence_threshold"],
-                                tracker_name=survey["tracker_name"],
-                                progress_callback=update_progress,
-                                clip_start_seconds=clip_start_seconds,
-                                clip_end_seconds=clip_end_seconds,
-                            )
+                        analysis = analyze_video(
+                            video_path=video_path,
+                            model=model,
+                            metadata=meta,
+                            count_lines=count_lines,
+                            speed_pairs=speed_pairs,
+                            density_roi=({key: value / 100 for key, value in roi.items()} if roi else None),
+                            confidence_threshold=survey["confidence_threshold"],
+                            tracker_name=survey["tracker_name"],
+                            progress_callback=update_progress,
+                            clip_start_seconds=clip_start_seconds,
+                            clip_end_seconds=clip_end_seconds,
+                        )
                         progress.progress(1.0, text="分析完成")
                         status.update(label="分析完成", state="complete", expanded=False)
 
@@ -414,9 +476,15 @@ if meta:
                             "movement_lines": count_lines,
                             "speed_pairs": speed_pairs,
                         }
+                        analysis_completed = True
                     except Exception as exc:
                         status.update(label="识别失败", state="error", expanded=True)
                         st.exception(exc)
+
+                if analysis_completed:
+                    cleanup_staged_upload()
+                    st.session_state["_traffic_upload_reset_pending"] = True
+                    st.rerun()
 
         bundle = st.session_state.get("analysis_bundle")
         if bundle and bundle.get("fingerprint") == fingerprint:
