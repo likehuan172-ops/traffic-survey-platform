@@ -1,3 +1,13 @@
+---
+title: 道路交通视频调查
+emoji: 🚦
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+license: agpl-3.0
+---
+
 # 道路交通视频调查
 
 用于从固定机位交通视频中识别车辆轨迹、统计计数线通过量、估算车速，并把结果写入用户提供的交通调查 Excel 模板。
@@ -37,13 +47,28 @@ streamlit run streamlit_app.py
 3. 将入口文件设为 `streamlit_app.py`，依赖文件设为 `requirements.txt`。
 4. 发布前确认实例的内存、运行时长和 CPU/GPU 配额能处理预期的视频长度；长视频建议使用 GPU 后端。
 
+## Hugging Face Spaces 试用部署
+
+项目已包含供 Spaces 使用的 `Dockerfile`，入口运行在 7860 端口。创建 Space 时选择 **Docker SDK**；内置 Streamlit SDK 已弃用。试用可先选 CPU Basic，约 2 vCPU、16 GB RAM 和 50 GB 非持久磁盘；CPU 推理长视频会比较慢，Space 重启后临时文件会消失。
+
+创建 Space 后，将项目推送到它的仓库：
+
+```bash
+git clone https://github.com/likehuan172-ops/traffic-survey-platform.git
+cd traffic-survey-platform
+git remote add hf https://huggingface.co/spaces/<你的HF用户名>/<Space名称>
+git push hf main
+```
+
+推送时按 Hugging Face 提示认证；请勿把访问令牌写进仓库文件。Space 的 README 元数据已设为 Docker SDK 和 7860 端口，上传上限为 1,500 MB。
+
 ## 数据要求与边界
 
 - 摄像机应固定；计数线、距离和密度范围由使用者根据实测现场标定。输入坐标使用画面宽、高的百分比。
 - 交叉口控制延误需要课程指定公式和停驶样本；交叉口通行能力还需要信号周期、有效绿灯和有效饱和周期数据。未提供时结果留空。
 - 路段行程延误需要同一路段的平峰基准时间；缺少基准时不推测。
 - 车辆检测分数不是统计准确率。摄像角度、遮挡、夜间、天气和车型口径都会影响结果；低置信记录需要人工核验。
-- Streamlit 上传数据在服务端内存中暂存。大约 1.2 GB 的视频会明显占用云端内存，Community Cloud 可能触发资源限制；需要稳定处理这类视频时，应使用独立的对象存储和后台处理服务。识别完成时，程序会删除临时视频并重置上传控件。
+- Streamlit 上传数据在服务端内存中暂存。大约 1.2 GB 的视频会占用云端内存；Hugging Face CPU Basic 的资源余量适合试用，但 CPU 推理会比较慢。识别成功后，程序会删除临时视频并重置上传控件；导出的 Excel 会保留在会话中供下载。
 - 模板中的路段密度公式在输出副本中修正为 `车辆数 / 区间长度 × 1000`；原始模板不会被改写。
 
 ## 许可证
