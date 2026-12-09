@@ -45,6 +45,26 @@ def inspect_video(path: str | Path) -> dict[str, Any]:
     }
 
 
+def read_video_frame(path: str | Path, second: float) -> np.ndarray:
+    """Read the frame nearest to a selected video time and return RGB pixels."""
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise ValueError("无法打开视频，不能读取所选时刻的画面。")
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if fps <= 0 or frame_count <= 0:
+            raise ValueError("视频帧率或总帧数无效，不能定位所选画面。")
+        frame_index = min(frame_count - 1, max(0, round(max(0.0, float(second)) * fps)))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            raise ValueError(f"无法读取视频第 {second:g} 秒附近的画面。")
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    finally:
+        cap.release()
+
+
 def _side(point: tuple[float, float], line: dict[str, Any]) -> float:
     x1, y1 = float(line["x1"]), float(line["y1"])
     x2, y2 = float(line["x2"]), float(line["y2"])

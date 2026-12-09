@@ -13,11 +13,16 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageDraw
-from streamlit_drawable_canvas import st_canvas
+try:
+    from streamlit_drawable_canvas import st_canvas
+    CANVAS_IMPORT_ERROR = ""
+except Exception as exc:
+    st_canvas = None
+    CANVAS_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 from ultralytics import YOLO
 
 from traffic_survey.exporter import TYPE_LABELS, create_filled_workbook
-from traffic_survey.vision import analyze_video, inspect_video
+from traffic_survey.vision import analyze_video, inspect_video, read_video_frame
 
 
 st.set_page_config(
@@ -108,12 +113,18 @@ def restore_calibration_rows(identity: str, rows: list[dict[str, Any]]) -> list[
 
 def draw_calibration_canvas(
     frame: pd.DataFrame,
-    meta: dict[str, Any],
+    preview_frame: Any,
+    preview_second: float,
     video_hash: str,
     kind: str,
     table_name: str,
 ) -> pd.DataFrame:
     if frame is None or frame.empty:
+        return frame
+    if st_canvas is None:
+        st.warning("绘线组件没有正常加载；应用仍可使用，请在下方坐标表手动填写。")
+        with st.expander("查看绘线组件错误"):
+            st.code(CANVAS_IMPORT_ERROR or "未获取到具体错误")
         return frame
 
     identity = calibration_identity(video_hash, kind, table_name)
@@ -136,7 +147,7 @@ def draw_calibration_canvas(
         key=f"calibration_target_{identity}",
     )
 
-    preview = Image.fromarray(meta["preview"])
+    preview = Image.fromarray(preview_frame)
     scale = min(1.0, 720 / max(preview.width, 1), 720 / max(preview.height, 1))
     canvas_width = max(1, round(preview.width * scale))
     canvas_height = max(1, round(preview.height * scale))
@@ -162,17 +173,23 @@ def draw_calibration_canvas(
 
     canvas_version_key = f"_calibration_canvas_version_{identity}"
     canvas_version = int(st.session_state.get(canvas_version_key, 0))
-    canvas_result = st_canvas(
-        background_image=background,
-        background_image_fit="stretch",
-        width=canvas_width,
-        height=canvas_height,
-        drawing_mode="line",
-        stroke_width=4,
-        stroke_color="#00e5ff",
-        update_streamlit=True,
-        key=f"calibration_canvas_{identity}_{selected_line_id}_{canvas_version}",
-    )
+    try:
+        canvas_result = st_canvas(
+            background_image=background,
+            background_image_fit="stretch",
+            width=canvas_width,
+            height=canvas_height,
+            drawing_mode="line",
+            stroke_width=4,
+            stroke_color="#00e5ff",
+            update_streamlit=True,
+            key=f"calibration_canvas_{identity}_{selected_line_id}_{canvas_version}_{preview_second:g}",
+        )
+    except Exception as exc:
+        st.warning("绘线组件运行失败；应用仍可使用，请在下方坐标表手动填写。")
+        with st.expander("查看绘线组件错误"):
+            st.code(f"{type(exc).__name__}: {exc}")
+        return frame
     objects = (canvas_result.json_data or {}).get("objects", []) if canvas_result else []
     drawn_lines = [obj for obj in objects if str(obj.get("type", "")).lower() == "line"]
     st.caption("青色线是当前画出的线；点击下方按钮保存后，坐标百分比会自动写入表格。")
@@ -221,6 +238,50 @@ def draw_calibration_canvas(
             st.rerun()
 
     return frame
+
+
+def select_calibration_preview(
+    meta: dict[str, Any],
+    video_path: Path | None,
+    video_hash: str,
+) -> tuple[Any, float]:
+    fps = float(meta.get("fps") or 0)
+    duration = float(meta.get("duration_seconds") or 0)
+    max_second = max(0.0, duration - (1 / fps if fps > 0 else 0.0))
+    can_seek = bool(video_path and Path(video_path).is_file())
+    frame_second = float(
+        st.number_input(
+            "选取标定帧时间（秒）",
+            min_value=0.0,
+            max_value=max_second,
+            value=0.0,
+            step=1.0,
+            key=f"calibration_second_{video_hash[:16]}",
+            disabled=not can_seek,
+            help="输入视频中的秒数，画线底图会切换到该秒对应的一帧。",
+        )
+    )
+    cache_key = f"_calibration_frame_cache_{video_hash[:16]}"
+    cached = st.session_state.get(cache_key)
+    if cached and abs(float(cached["second"]) - frame_second) < 0.001:
+        preview = cached["frame"]
+    elif can_seek:
+        if frame_second <= 0:
+            preview = meta["preview"]
+        else:
+            try:
+                preview = read_video_frame(video_path, frame_second)
+            except Exception as exc:
+                st.warning(f"读取第 {frame_second:g} 秒的画面失败，暂时显示首帧：{exc}")
+                preview = meta["preview"]
+                frame_second = 0.0
+        st.session_state[cache_key] = {"second": frame_second, "frame": preview}
+    else:
+        preview = meta["preview"]
+        st.caption("视频已清理，当前只能查看首帧；重新上传后可选择其他时刻。")
+
+    st.image(preview, caption=f"画线底图：视频第 {frame_second:g} 秒", alt="标定视频帧", width=640)
+    return preview, frame_second
 
 
 def line_records(frame: pd.DataFrame, line_type: str) -> list[dict[str, Any]]:
@@ -369,7 +430,6 @@ else:
 
 if meta:
     mins = meta["duration_seconds"] / 60
-    st.image(meta["preview"], caption="视频首帧参考图；标定时可在下方画线，坐标会自动换算为百分比。", alt="上传视频首帧", width=640)
     duration_col, fps_col, size_col = st.columns(3)
     duration_col.metric("视频时长", f"{mins:.2f} 分钟")
     fps_col.metric("帧率", f"{meta['fps']:.2f} fps")
@@ -431,7 +491,8 @@ if meta:
         survey = None
     if survey:
         st.subheader("标定识别区域")
-        st.caption("先根据首帧位置填写计数线。坐标范围为 0–100；如线路配置不确定，先用短片段人工核对结果。")
+        st.caption("可选择视频中的任意秒数作为标定画面；画线坐标会按画面尺寸自动换算为百分比。")
+        calibration_preview, calibration_frame_second = select_calibration_preview(meta, video_path, video_hash)
 
         movement_frame = None
         road_frame = None
@@ -461,7 +522,7 @@ if meta:
                 key=f"movement_lines_{movement_identity}_{movement_editor_version}",
                 alt="交叉口进口方向、转向和计数线坐标",
             )
-            movement_frame = draw_calibration_canvas(movement_frame, meta, video_hash, kind, "movement")
+            movement_frame = draw_calibration_canvas(movement_frame, calibration_preview, calibration_frame_second, video_hash, kind, "movement")
         else:
             if kind == "minor_road":
                 st.caption("次要路段按10分钟调查：请给实际存在的每条车道启用一条计数线，并在首帧中把线放在对应车道内；结果会按方向、车道和车型分别列出。")
@@ -517,7 +578,7 @@ if meta:
                 key=f"road_lines_{road_identity}_{road_editor_version}",
                 alt="路段交通量、地点车速和区间车速的标定线",
             )
-            road_frame = draw_calibration_canvas(road_frame, meta, video_hash, kind, "road")
+            road_frame = draw_calibration_canvas(road_frame, calibration_preview, calibration_frame_second, video_hash, kind, "road")
             d1, d2, d3 = st.columns(3)
             spot_distance = d1.number_input("地点车速 A/B 线间距（米）", min_value=0.0, value=20.0, step=1.0)
             section_distance = d2.number_input("区间车速 A/B 线间距（米）", min_value=0.0, value=100.0, step=5.0)
