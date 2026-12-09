@@ -128,7 +128,7 @@ def draw_calibration_canvas(
     }
     line_ids = list(labels)
     st.markdown("**在首帧上直接画标定线**")
-    st.caption("在画面上按住鼠标或手指拖动，画好后选择要写入的线并点击保存。彩色线是已启用的标定线。")
+    st.caption("先在上方选择要标定的方向、车道或速度线，再按住鼠标或手指拖动；彩色线是已启用的标定线。")
     selected_line_id = st.selectbox(
         "这条新画的线对应",
         options=line_ids,
@@ -175,7 +175,7 @@ def draw_calibration_canvas(
     )
     objects = (canvas_result.json_data or {}).get("objects", []) if canvas_result else []
     drawn_lines = [obj for obj in objects if str(obj.get("type", "")).lower() == "line"]
-    st.caption("青色线为当前画出的线；保存后坐标百分比会自动写进下方表格。")
+    st.caption("青色线是当前画出的线；点击下方按钮保存后，坐标百分比会自动写入表格。")
     if st.button(
         "保存线并自动填写坐标",
         key=f"save_calibration_{identity}_{selected_line_id}_{canvas_version}",
