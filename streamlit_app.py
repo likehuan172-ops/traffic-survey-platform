@@ -177,7 +177,6 @@ def draw_calibration_canvas(
     try:
         canvas_result = st_canvas(
             background_image=background,
-            background_image_fit="stretch",
             width=canvas_width,
             height=canvas_height,
             drawing_mode="line",
