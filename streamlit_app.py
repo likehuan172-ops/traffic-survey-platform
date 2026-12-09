@@ -13,7 +13,6 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageDraw
-from ultralytics import YOLO
 
 from traffic_survey.exporter import TYPE_LABELS, create_filled_workbook
 from traffic_survey.vision import analyze_video, inspect_video, read_video_frame
@@ -46,6 +45,8 @@ UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 
 @st.cache_resource(show_spinner="载入车辆识别模型…")
 def load_detector(model_name: str) -> Any:
+    from ultralytics import YOLO
+
     return YOLO(model_name)
 
 
