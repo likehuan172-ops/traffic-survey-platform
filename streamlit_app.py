@@ -13,12 +13,6 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageDraw
-try:
-    from streamlit_drawable_canvas import st_canvas
-    CANVAS_IMPORT_ERROR = ""
-except Exception as exc:
-    st_canvas = None
-    CANVAS_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 from ultralytics import YOLO
 
 from traffic_survey.exporter import TYPE_LABELS, create_filled_workbook
@@ -30,6 +24,13 @@ st.set_page_config(
     page_icon=":material/traffic:",
     layout="wide",
 )
+
+try:
+    from streamlit_drawable_canvas import st_canvas
+    CANVAS_IMPORT_ERROR = ""
+except Exception as exc:
+    st_canvas = None
+    CANVAS_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
 TYPE_CHOICES = {
     "主要交叉口": "major_intersection",
