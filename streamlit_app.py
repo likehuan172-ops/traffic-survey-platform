@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 import tempfile
 import uuid
@@ -11,6 +12,8 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
+from PIL import Image, ImageDraw
+from streamlit_drawable_canvas import st_canvas
 from ultralytics import YOLO
 
 from traffic_survey.exporter import TYPE_LABELS, create_filled_workbook
@@ -48,7 +51,7 @@ def cleanup_staged_upload() -> None:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def stage_uploaded_video(uploaded: Any) -> tuple[Path, dict[str, Any], str, bool]:
+def stage_uploaded_video(uploaded: Any, progress_callback: Any = None) -> tuple[Path, dict[str, Any], str, bool]:
     signature = (getattr(uploaded, "file_id", None), uploaded.name, int(uploaded.size))
     existing_path = st.session_state.get("_traffic_upload_video_path")
     if (
@@ -68,10 +71,15 @@ def stage_uploaded_video(uploaded: Any) -> tuple[Path, dict[str, Any], str, bool
     digest = hashlib.sha256()
     try:
         uploaded.seek(0)
+        bytes_written = 0
+        total_bytes = max(int(uploaded.size), 1)
         with video_path.open("wb") as destination:
             while chunk := uploaded.read(UPLOAD_CHUNK_BYTES):
                 destination.write(chunk)
                 digest.update(chunk)
+                bytes_written += len(chunk)
+                if progress_callback:
+                    progress_callback(bytes_written, total_bytes)
         uploaded.seek(0)
         meta = inspect_video(video_path)
     except Exception:
@@ -86,6 +94,133 @@ def stage_uploaded_video(uploaded: Any) -> tuple[Path, dict[str, Any], str, bool
     st.session_state["_traffic_upload_meta"] = meta
     st.session_state["_traffic_upload_hash"] = video_hash
     return video_path, meta, video_hash, True
+
+
+def calibration_identity(video_hash: str, kind: str, table_name: str) -> str:
+    return f"{video_hash[:16]}_{kind}_{table_name}"
+
+
+def restore_calibration_rows(identity: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    saved = st.session_state.get(f"_calibration_rows_{identity}", [])
+    saved_by_id = {str(row.get("线ID")): row for row in saved if isinstance(row, dict)}
+    return [{**row, **saved_by_id.get(str(row["线ID"]), {})} for row in rows]
+
+
+def draw_calibration_canvas(
+    frame: pd.DataFrame,
+    meta: dict[str, Any],
+    video_hash: str,
+    kind: str,
+    table_name: str,
+) -> pd.DataFrame:
+    if frame is None or frame.empty:
+        return frame
+
+    identity = calibration_identity(video_hash, kind, table_name)
+    records = frame.to_dict(orient="records")
+    labels = {
+        str(row["线ID"]): str(
+            row.get("标记")
+            or f"{row.get('进口方向', '')}-{row.get('转向', '')}"
+            or row.get("线ID", "")
+        )
+        for row in records
+    }
+    line_ids = list(labels)
+    st.markdown("**在首帧上直接画标定线**")
+    st.caption("在画面上按住鼠标或手指拖动，画好后选择要写入的线并点击保存。彩色线是已启用的标定线。")
+    selected_line_id = st.selectbox(
+        "这条新画的线对应",
+        options=line_ids,
+        format_func=lambda line_id: f"{line_id} · {labels[line_id]}",
+        key=f"calibration_target_{identity}",
+    )
+
+    preview = Image.fromarray(meta["preview"])
+    scale = min(1.0, 720 / max(preview.width, 1), 720 / max(preview.height, 1))
+    canvas_width = max(1, round(preview.width * scale))
+    canvas_height = max(1, round(preview.height * scale))
+    background = preview.resize((canvas_width, canvas_height))
+    painter = ImageDraw.Draw(background)
+    palette = ["#ff4b4b", "#ffb000", "#00a86b", "#a855f7", "#168cff", "#e83e8c"]
+    for index, row in enumerate(records):
+        if not row.get("启用", False):
+            continue
+        coords = [row.get(name, 0) for name in ("x1%", "y1%", "x2%", "y2%")]
+        if any(pd.isna(value) for value in coords):
+            continue
+        x1, y1, x2, y2 = [float(value) for value in coords]
+        if abs(x2 - x1) + abs(y2 - y1) < 0.1:
+            continue
+        points = (
+            (round(x1 * canvas_width / 100), round(y1 * canvas_height / 100)),
+            (round(x2 * canvas_width / 100), round(y2 * canvas_height / 100)),
+        )
+        color = palette[index % len(palette)]
+        painter.line(points, fill=color, width=3)
+        painter.text((points[0][0] + 3, points[0][1] + 3), str(row.get("线ID", "")), fill=color)
+
+    canvas_version_key = f"_calibration_canvas_version_{identity}"
+    canvas_version = int(st.session_state.get(canvas_version_key, 0))
+    canvas_result = st_canvas(
+        background_image=background,
+        background_image_fit="stretch",
+        width=canvas_width,
+        height=canvas_height,
+        drawing_mode="line",
+        stroke_width=4,
+        stroke_color="#00e5ff",
+        update_streamlit=True,
+        key=f"calibration_canvas_{identity}_{selected_line_id}_{canvas_version}",
+    )
+    objects = (canvas_result.json_data or {}).get("objects", []) if canvas_result else []
+    drawn_lines = [obj for obj in objects if str(obj.get("type", "")).lower() == "line"]
+    st.caption("青色线为当前画出的线；保存后坐标百分比会自动写进下方表格。")
+    if st.button(
+        "保存线并自动填写坐标",
+        key=f"save_calibration_{identity}_{selected_line_id}_{canvas_version}",
+        disabled=not drawn_lines,
+        type="secondary",
+    ):
+        obj = drawn_lines[-1]
+        center_x = float(obj.get("left", 0)) + float(obj.get("width", 0)) / 2
+        center_y = float(obj.get("top", 0)) + float(obj.get("height", 0)) / 2
+        angle = math.radians(float(obj.get("angle", 0)))
+        scale_x = float(obj.get("scaleX", 1)) * (-1 if obj.get("flipX") else 1)
+        scale_y = float(obj.get("scaleY", 1)) * (-1 if obj.get("flipY") else 1)
+
+        def canvas_point(x_name: str, y_name: str) -> tuple[float, float]:
+            local_x = float(obj.get(x_name, 0)) * scale_x
+            local_y = float(obj.get(y_name, 0)) * scale_y
+            return (
+                center_x + local_x * math.cos(angle) - local_y * math.sin(angle),
+                center_y + local_x * math.sin(angle) + local_y * math.cos(angle),
+            )
+
+        start_x, start_y = canvas_point("x1", "y1")
+        end_x, end_y = canvas_point("x2", "y2")
+        if abs(end_x - start_x) + abs(end_y - start_y) < 8:
+            st.warning("这条线太短，请重新画一条更长的线。")
+        else:
+            coords = {
+                "x1%": round(max(0.0, min(100.0, start_x / canvas_width * 100)), 1),
+                "y1%": round(max(0.0, min(100.0, start_y / canvas_height * 100)), 1),
+                "x2%": round(max(0.0, min(100.0, end_x / canvas_width * 100)), 1),
+                "y2%": round(max(0.0, min(100.0, end_y / canvas_height * 100)), 1),
+            }
+            updated_rows = frame.to_dict(orient="records")
+            for row in updated_rows:
+                if str(row.get("线ID")) == str(selected_line_id):
+                    row.update(coords)
+                    row["启用"] = True
+                    break
+            st.session_state[f"_calibration_rows_{identity}"] = updated_rows
+            editor_version_key = f"_calibration_editor_version_{identity}"
+            st.session_state[editor_version_key] = int(st.session_state.get(editor_version_key, 0)) + 1
+            st.session_state[canvas_version_key] = canvas_version + 1
+            st.rerun()
+
+    return frame
 
 
 def line_records(frame: pd.DataFrame, line_type: str) -> list[dict[str, Any]]:
@@ -192,7 +327,33 @@ if uploaded is not None:
     if uploaded.size >= 900 * 1024 * 1024:
         st.warning("大视频会占用云端内存。Community Cloud 的资源有限，约 1.2 GB 的视频可能触发内存限制；若部署实例重启，需要改用独立处理后端。")
     try:
-        video_path, meta, video_hash, changed = stage_uploaded_video(uploaded)
+        upload_signature = (getattr(uploaded, "file_id", None), uploaded.name, int(uploaded.size))
+        staged_path = st.session_state.get("_traffic_upload_video_path")
+        already_staged = (
+            upload_signature == st.session_state.get("_traffic_upload_signature")
+            and staged_path
+            and Path(staged_path).is_file()
+        )
+        progress_bar = None
+        if not already_staged:
+            st.caption("浏览器网络上传由上传控件显示；文件到达后，下面显示服务器暂存进度。")
+            progress_bar = st.progress(0.0, text="服务器暂存 0%")
+            last_percent = [-1]
+
+            def update_staging_progress(current_bytes: int, total_bytes: int) -> None:
+                percent = min(100, round(current_bytes / max(total_bytes, 1) * 100))
+                if percent != last_percent[0]:
+                    progress_bar.progress(percent / 100, text=f"服务器暂存 {percent}%")
+                    last_percent[0] = percent
+        else:
+            update_staging_progress = None
+
+        video_path, meta, video_hash, changed = stage_uploaded_video(
+            uploaded,
+            progress_callback=update_staging_progress,
+        )
+        if progress_bar:
+            progress_bar.progress(1.0, text="服务器暂存完成 100%")
         st.session_state["_traffic_saved_meta"] = meta
         st.session_state["_traffic_saved_hash"] = video_hash
     except Exception as exc:
@@ -208,7 +369,7 @@ else:
 
 if meta:
     mins = meta["duration_seconds"] / 60
-    st.image(meta["preview"], caption="视频首帧。下方坐标以画面宽、高百分比填写。", alt="上传视频首帧", width=640)
+    st.image(meta["preview"], caption="视频首帧参考图；标定时可在下方画线，坐标会自动换算为百分比。", alt="上传视频首帧", width=640)
     duration_col, fps_col, size_col = st.columns(3)
     duration_col.metric("视频时长", f"{mins:.2f} 分钟")
     fps_col.metric("帧率", f"{meta['fps']:.2f} fps")
@@ -282,6 +443,9 @@ if meta:
                     [(a, m) for a in ["北进口", "南进口", "东进口", "西进口"] for m in ["左转", "直行", "右转"]], start=1
                 )
             ]
+            movement_identity = calibration_identity(video_hash, kind, "movement")
+            movement_rows = restore_calibration_rows(movement_identity, movement_rows)
+            movement_editor_version = int(st.session_state.get(f"_calibration_editor_version_{movement_identity}", 0))
             movement_frame = st.data_editor(
                 pd.DataFrame(movement_rows),
                 hide_index=True,
@@ -289,14 +453,15 @@ if meta:
                 disabled=["线ID", "进口方向", "转向"],
                 column_config={
                     "启用": st.column_config.CheckboxColumn("启用", help="开启此进口方向/转向的计数线"),
-                    "x1%": st.column_config.NumberColumn("x1%", min_value=0, max_value=100, step=1),
-                    "y1%": st.column_config.NumberColumn("y1%", min_value=0, max_value=100, step=1),
-                    "x2%": st.column_config.NumberColumn("x2%", min_value=0, max_value=100, step=1),
-                    "y2%": st.column_config.NumberColumn("y2%", min_value=0, max_value=100, step=1),
+                    "x1%": st.column_config.NumberColumn("x1%", min_value=0, max_value=100, step=0.1),
+                    "y1%": st.column_config.NumberColumn("y1%", min_value=0, max_value=100, step=0.1),
+                    "x2%": st.column_config.NumberColumn("x2%", min_value=0, max_value=100, step=0.1),
+                    "y2%": st.column_config.NumberColumn("y2%", min_value=0, max_value=100, step=0.1),
                 },
-                key=f"movement_lines_{kind}",
+                key=f"movement_lines_{movement_identity}_{movement_editor_version}",
                 alt="交叉口进口方向、转向和计数线坐标",
             )
+            movement_frame = draw_calibration_canvas(movement_frame, meta, video_hash, kind, "movement")
         else:
             if kind == "minor_road":
                 st.caption("次要路段按10分钟调查：请给实际存在的每条车道启用一条计数线，并在首帧中把线放在对应车道内；结果会按方向、车道和车型分别列出。")
@@ -333,6 +498,9 @@ if meta:
                     {"启用": False, "线ID": "section_B", "标记": "区间车速 B 线", "方向": "", "车道": "", "x1%": 10.0, "y1%": 65.0, "x2%": 90.0, "y2%": 65.0},
                 ]
             )
+            road_identity = calibration_identity(video_hash, kind, "road")
+            road_rows = restore_calibration_rows(road_identity, road_rows)
+            road_editor_version = int(st.session_state.get(f"_calibration_editor_version_{road_identity}", 0))
             road_frame = st.data_editor(
                 pd.DataFrame(road_rows),
                 hide_index=True,
@@ -341,14 +509,15 @@ if meta:
                 column_config={
                     "启用": st.column_config.CheckboxColumn("启用"),
                     "方向": st.column_config.SelectboxColumn("方向", options=["", "正向", "反向"]),
-                    "x1%": st.column_config.NumberColumn("x1%", min_value=0, max_value=100, step=1),
-                    "y1%": st.column_config.NumberColumn("y1%", min_value=0, max_value=100, step=1),
-                    "x2%": st.column_config.NumberColumn("x2%", min_value=0, max_value=100, step=1),
-                    "y2%": st.column_config.NumberColumn("y2%", min_value=0, max_value=100, step=1),
+                    "x1%": st.column_config.NumberColumn("x1%", min_value=0, max_value=100, step=0.1),
+                    "y1%": st.column_config.NumberColumn("y1%", min_value=0, max_value=100, step=0.1),
+                    "x2%": st.column_config.NumberColumn("x2%", min_value=0, max_value=100, step=0.1),
+                    "y2%": st.column_config.NumberColumn("y2%", min_value=0, max_value=100, step=0.1),
                 },
-                key=f"road_lines_{kind}",
+                key=f"road_lines_{road_identity}_{road_editor_version}",
                 alt="路段交通量、地点车速和区间车速的标定线",
             )
+            road_frame = draw_calibration_canvas(road_frame, meta, video_hash, kind, "road")
             d1, d2, d3 = st.columns(3)
             spot_distance = d1.number_input("地点车速 A/B 线间距（米）", min_value=0.0, value=20.0, step=1.0)
             section_distance = d2.number_input("区间车速 A/B 线间距（米）", min_value=0.0, value=100.0, step=5.0)
