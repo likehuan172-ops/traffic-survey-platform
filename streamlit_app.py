@@ -25,6 +25,29 @@ st.set_page_config(
 )
 
 try:
+    import streamlit.elements.image as _streamlit_image
+    if not hasattr(_streamlit_image, "image_to_url"):
+        from streamlit.elements.lib.image_utils import image_to_url as _image_to_url
+        from streamlit.elements.lib.layout_utils import create_layout_config
+
+        def _canvas_image_to_url(
+            image: Any,
+            width: int,
+            clamp: bool,
+            channels: str,
+            output_format: str,
+            image_id: str,
+        ) -> str:
+            return _image_to_url(
+                image,
+                create_layout_config(width=width),
+                clamp,
+                channels,
+                output_format,
+                image_id,
+            )
+
+        _streamlit_image.image_to_url = _canvas_image_to_url
     from streamlit_drawable_canvas import st_canvas
     CANVAS_IMPORT_ERROR = ""
 except Exception as exc:
