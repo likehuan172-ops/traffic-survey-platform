@@ -4,6 +4,7 @@ streamlit==1.66.0
 torch==2.15.0+cpu
 torchvision==0.29.2+cpu
 ultralytics==8.4.84
+lap>=0.5.12
 openpyxl>=3.1.5
 pandas>=2.2.3
 numpy>=1.26.4
