@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import math
 from pathlib import Path
 from typing import Any, Callable
 
@@ -136,6 +137,8 @@ def analyze_video(
     density_roi: dict[str, float] | None,
     confidence_threshold: float,
     tracker_name: str,
+    imgsz: int = 960,
+    frame_stride: int = 1,
     progress_callback: Callable[[int, int], None] | None = None,
     clip_start_seconds: float = 0.0,
     clip_end_seconds: float | None = None,
@@ -146,6 +149,7 @@ def analyze_video(
     """
     fps = float(metadata["fps"])
     total_frames = int(metadata["frame_count"])
+    frame_stride = max(1, int(frame_stride))
     width = int(metadata["width"])
     height = int(metadata["height"])
     if fps <= 0 or width <= 0 or height <= 0:
@@ -211,6 +215,10 @@ def analyze_video(
     density_samples: list[dict[str, Any]] = []
     next_density_second = 0
     frame_index = 0
+    expected_frames = min(
+        math.ceil(total_frames / frame_stride),
+        max(1, math.ceil(clip_end_seconds * fps / frame_stride)),
+    )
 
     results = model.track(
         source=str(video_path),
@@ -219,11 +227,12 @@ def analyze_video(
         tracker=tracker_name,
         conf=confidence_threshold,
         classes=[2, 3, 5, 7],
-        imgsz=960,
+        imgsz=int(imgsz),
+        vid_stride=frame_stride,
         verbose=False,
     )
     for result in results:
-        second = frame_index / fps
+        second = frame_index * frame_stride / fps
         if second >= clip_end_seconds:
             break
         detections = _track_box_data(result)
@@ -262,7 +271,10 @@ def analyze_video(
                     if crossing is None:
                         continue
                     fraction, sign = crossing
-                    crossing_second = max(0.0, (frame_index - 1 + fraction) / fps)
+                    crossing_second = max(
+                        0.0,
+                        ((frame_index - 1) * frame_stride + fraction * frame_stride) / fps,
+                    )
                     track["crossed_lines"].add(line_id)
                     track["counted_count_line"] = line_id
                     track["line_times"][line_id] = (crossing_second, sign)
@@ -290,7 +302,10 @@ def analyze_video(
                         if crossing is None:
                             continue
                         fraction, sign = crossing
-                        crossing_second = max(0.0, (frame_index - 1 + fraction) / fps)
+                        crossing_second = max(
+                            0.0,
+                            ((frame_index - 1) * frame_stride + fraction * frame_stride) / fps,
+                        )
                         track["crossed_lines"].add(line_id)
                         track["line_times"][line_id] = (crossing_second, sign)
 
@@ -304,10 +319,10 @@ def analyze_video(
 
         frame_index += 1
         if progress_callback and frame_index % 50 == 0:
-            progress_callback(frame_index, total_frames)
+            progress_callback(frame_index, expected_frames)
 
     if progress_callback:
-        progress_callback(frame_index, total_frames)
+        progress_callback(frame_index, expected_frames)
 
     final_tracks: dict[int, dict[str, Any]] = {}
     for track_id, track in tracks.items():
@@ -433,4 +448,5 @@ def analyze_video(
         "duration_seconds": clip_end_seconds - clip_start_seconds,
         "fps": fps,
     }
+
 
