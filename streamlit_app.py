@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import base64
+import io
 import json
 import math
 import shutil
 import tempfile
+import time as clock_time
 import uuid
-from datetime import date, time
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
 
@@ -27,9 +30,6 @@ st.set_page_config(
 try:
     import streamlit.elements.image as _streamlit_image
     if not hasattr(_streamlit_image, "image_to_url"):
-        from streamlit.elements.lib.image_utils import image_to_url as _image_to_url
-        from streamlit.elements.lib.layout_utils import create_layout_config
-
         def _canvas_image_to_url(
             image: Any,
             width: int,
@@ -38,14 +38,13 @@ try:
             output_format: str,
             image_id: str,
         ) -> str:
-            return _image_to_url(
-                image,
-                create_layout_config(width=width),
-                clamp,
-                channels,
-                output_format,
-                image_id,
-            )
+            # streamlit-drawable-canvas 0.9.3 expects the removed private
+            # Streamlit helper to return a URL. A data URL keeps the frame
+            # available inside the component iframe on Streamlit Cloud/mobile.
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+            return f"data:image/png;base64,{encoded}"
 
         _streamlit_image.image_to_url = _canvas_image_to_url
     from streamlit_drawable_canvas import st_canvas
@@ -62,6 +61,11 @@ TYPE_CHOICES = {
 }
 VEHICLE_TYPES = ["小汽车", "公交车", "货车", "其他"]
 TRACKERS = {"ByteTrack（遮挡较少、速度优先）": "bytetrack.yaml", "BoT-SORT（适合有一定遮挡）": "botsort.yaml"}
+PROCESSING_MODES = {
+    "均衡（640，逐帧识别）": (640, 1),
+    "精细（960，逐帧识别）": (960, 1),
+    "快速预览（640，每 2 帧识别 1 帧）": (640, 2),
+}
 UPLOAD_LIMIT_MB = 1500
 UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 
@@ -79,6 +83,92 @@ def cleanup_staged_upload() -> None:
     st.session_state.pop("_traffic_upload_signature", None)
     if temp_dir:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def update_upload_record(video_hash: str, **updates: Any) -> None:
+    if not video_hash:
+        return
+    records = list(st.session_state.get("_traffic_upload_history", []))
+    existing = next((item for item in records if item.get("id") == video_hash), {})
+    record = {**existing, "id": video_hash, **updates}
+    if not existing.get("uploaded_at"):
+        record["uploaded_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    records = [item for item in records if item.get("id") != video_hash]
+    records.insert(0, record)
+    st.session_state["_traffic_upload_history"] = records[:20]
+
+
+def render_upload_history(records: list[dict[str, Any]]) -> None:
+    records_json = json.dumps(records, ensure_ascii=False)
+    records_json = records_json.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    component_html = f"""
+    <!doctype html>
+    <html><head><meta charset="utf-8">
+    <style>
+      body {{ margin: 0; font: 14px sans-serif; color: #1b292d; background: #f6f8f7; }}
+      .list {{ max-height: 230px; overflow-y: auto; }}
+      .item {{ padding: 10px 12px; margin: 0 0 8px; border: 1px solid #d5dfdd; border-radius: 9px; background: white; }}
+      .name {{ font-weight: 600; overflow-wrap: anywhere; }}
+      .meta {{ margin-top: 4px; color: #667579; font-size: 12px; }}
+      .status {{ margin-top: 5px; color: #176b51; font-size: 12px; }}
+      .empty {{ padding: 12px; color: #667579; border: 1px dashed #b7c5c2; border-radius: 9px; }}
+      .note {{ margin: 7px 2px 0; color: #667579; font-size: 11px; }}
+    </style></head><body>
+    <div class="list" id="records"></div>
+    <div class="note">这里只保留文件信息和处理状态，不保存视频；记录保存在当前浏览器。</div>
+    <script>
+      const incoming = {records_json};
+      const storageKey = "traffic-survey-platform-upload-history-v1";
+      let saved = [];
+      let storageWorks = true;
+      try {{ saved = JSON.parse(localStorage.getItem(storageKey) || "[]"); }}
+      catch (_) {{ storageWorks = false; }}
+      const merged = new Map();
+      for (const item of (Array.isArray(saved) ? saved : [])) merged.set(String(item.id), item);
+      for (const item of incoming) merged.set(String(item.id), {{ ...(merged.get(String(item.id)) || {{}}), ...item }});
+      const history = Array.from(merged.values())
+        .sort((a, b) => String(b.uploaded_at || "").localeCompare(String(a.uploaded_at || "")))
+        .slice(0, 20);
+      try {{ localStorage.setItem(storageKey, JSON.stringify(history)); }}
+      catch (_) {{ storageWorks = false; }}
+      const root = document.getElementById("records");
+      function formatSize(bytes) {{
+        const value = Number(bytes || 0);
+        return value >= 1073741824 ? (value / 1073741824).toFixed(2) + " GB" : (value / 1048576).toFixed(0) + " MB";
+      }}
+      function formatDuration(seconds) {{
+        const value = Math.max(0, Math.round(Number(seconds || 0)));
+        return Math.floor(value / 60) + "分" + String(value % 60).padStart(2, "0") + "秒";
+      }}
+      if (!history.length) {{
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "还没有上传记录";
+        root.appendChild(empty);
+      }} else {{
+        for (const record of history) {{
+          const card = document.createElement("div");
+          card.className = "item";
+          const name = document.createElement("div");
+          name.className = "name";
+          name.textContent = record.filename || "未命名视频";
+          const meta = document.createElement("div");
+          meta.className = "meta";
+          meta.textContent = `${{record.uploaded_at || ""}} · ${{formatSize(record.size_bytes)}} · ${{formatDuration(record.duration_seconds)}}`;
+          const status = document.createElement("div");
+          status.className = "status";
+          status.textContent = [record.status || "已上传", record.survey_type || ""].filter(Boolean).join(" · ");
+          card.append(name, meta, status);
+          root.appendChild(card);
+        }}
+      }}
+      if (!storageWorks) {{
+        const note = document.querySelector(".note");
+        note.textContent = "浏览器暂不允许保存本地记录；当前页面中的记录仍可查看。";
+      }}
+    </script></body></html>
+    """
+    st.components.v1.html(component_html, height=280, scrolling=False)
 
 
 def stage_uploaded_video(uploaded: Any, progress_callback: Any = None) -> tuple[Path, dict[str, Any], str, bool]:
@@ -357,12 +447,14 @@ def speed_pair(pair_id: str, label: str, frame: pd.DataFrame, distance_m: float)
     }
 
 
-def make_fingerprint(video_hash: str, kind: str, model_name: str, tracker_name: str, clip_start: float, clip_end: float, lines: list[dict[str, Any]], pairs: list[dict[str, Any]], density_roi: dict[str, float] | None) -> str:
+def make_fingerprint(video_hash: str, kind: str, model_name: str, tracker_name: str, clip_start: float, clip_end: float, lines: list[dict[str, Any]], pairs: list[dict[str, Any]], density_roi: dict[str, float] | None, imgsz: int, frame_stride: int) -> str:
     payload = {
         "video": video_hash,
         "type": kind,
         "model": model_name,
         "tracker": tracker_name,
+        "imgsz": imgsz,
+        "frame_stride": frame_stride,
         "clip_start": clip_start,
         "clip_end": clip_end,
         "lines": lines,
@@ -452,6 +544,18 @@ else:
     st.session_state.pop("_traffic_saved_meta", None)
     st.session_state.pop("_traffic_saved_hash", None)
 
+if uploaded is not None and meta and video_hash:
+    update_upload_record(
+        video_hash,
+        filename=uploaded.name,
+        size_bytes=int(uploaded.size),
+        duration_seconds=float(meta["duration_seconds"]),
+        status="待识别",
+    )
+
+st.subheader("上传记录")
+render_upload_history(st.session_state.get("_traffic_upload_history", []))
+
 if meta:
     mins = meta["duration_seconds"] / 60
     duration_col, fps_col, size_col = st.columns(3)
@@ -475,6 +579,13 @@ if meta:
         c7, c8 = st.columns(2)
         tracker_label = c7.selectbox("轨迹跟踪器", list(TRACKERS))
         confidence_threshold = c8.slider("单帧检测阈值", min_value=0.10, max_value=0.80, value=0.25, step=0.05)
+        processing_label = st.selectbox(
+            "识别速度模式",
+            list(PROCESSING_MODES),
+            index=0,
+            help="均衡模式逐帧识别，适合正式统计；快速预览会跳过一半视频帧，速度更快但可能漏掉车辆，不建议用于最终交通量或车速结果。",
+        )
+        analysis_imgsz, frame_stride = PROCESSING_MODES[processing_label]
 
         st.subheader("视频片段")
         c9, c10 = st.columns(2)
@@ -503,6 +614,9 @@ if meta:
             "model_label": model_label,
             "tracker_name": TRACKERS[tracker_label],
             "tracker_label": tracker_label,
+            "processing_label": processing_label,
+            "imgsz": int(analysis_imgsz),
+            "frame_stride": int(frame_stride),
             "confidence_threshold": float(confidence_threshold),
             "clip_start": float(clip_start),
             "analysis_minutes": float(analysis_minutes),
@@ -658,7 +772,30 @@ if meta:
             speed_pairs = [pair for pair in (spot, section) if pair]
         clip_start_seconds = float(survey["clip_start"])
         clip_end_seconds = min(meta["duration_seconds"], clip_start_seconds + float(survey["analysis_minutes"]) * 60)
-        fingerprint = make_fingerprint(video_hash, kind, survey["model_name"], survey["tracker_name"], clip_start_seconds, clip_end_seconds, count_lines, speed_pairs, roi)
+        analysis_imgsz = int(survey.get("imgsz", 640))
+        frame_stride = int(survey.get("frame_stride", 1))
+        fingerprint = make_fingerprint(
+            video_hash,
+            kind,
+            survey["model_name"],
+            survey["tracker_name"],
+            clip_start_seconds,
+            clip_end_seconds,
+            count_lines,
+            speed_pairs,
+            roi,
+            analysis_imgsz,
+            frame_stride,
+        )
+        frames_before_clip_end = min(
+            int(meta["frame_count"]),
+            max(1, math.ceil(clip_end_seconds * float(meta["fps"]))),
+        )
+        expected_analysis_frames = math.ceil(frames_before_clip_end / frame_stride)
+        st.caption(
+            f"本次约需识别 {expected_analysis_frames:,} 帧（{survey.get('processing_label', '均衡模式')}）；"
+            "处理时长取决于云端算力和视频编码。"
+        )
 
         if uploaded is None:
             st.caption("识别完成后，视频已从云端临时目录和上传控件中清除；当前识别结果仍可查看和导出。")
@@ -680,12 +817,22 @@ if meta:
                     try:
                         if video_path is None or not Path(video_path).is_file():
                             raise ValueError("视频临时文件已清理，请重新上传后再识别。")
+                        progress = st.progress(0.0, text="载入车辆识别模型…")
                         model = load_detector(survey["model_name"])
-                        progress = st.progress(0.0, text="准备视频帧…")
+                        progress.progress(0.0, text=f"模型已载入，准备处理约 {expected_analysis_frames:,} 帧…")
+                        analysis_started_at = clock_time.perf_counter()
 
                         def update_progress(current: int, total: int) -> None:
                             if total > 0:
-                                progress.progress(min(current / total, 0.99), text=f"已处理 {current:,} / {total:,} 帧")
+                                ratio = min(current / total, 0.99)
+                                elapsed = max(clock_time.perf_counter() - analysis_started_at, 0.001)
+                                rate = current / elapsed
+                                remaining = max(0.0, (total - current) / rate) if rate > 0 else 0.0
+                                eta_text = f"约剩 {remaining:.0f} 秒" if remaining < 60 else f"约剩 {remaining / 60:.1f} 分钟"
+                                progress.progress(
+                                    ratio,
+                                    text=f"已处理 {current:,} / {total:,} 帧 · {rate:.1f} 帧/秒 · {eta_text}",
+                                )
 
                         analysis = analyze_video(
                             video_path=video_path,
@@ -696,6 +843,8 @@ if meta:
                             density_roi=({key: value / 100 for key, value in roi.items()} if roi else None),
                             confidence_threshold=survey["confidence_threshold"],
                             tracker_name=survey["tracker_name"],
+                            imgsz=analysis_imgsz,
+                            frame_stride=frame_stride,
                             progress_callback=update_progress,
                             clip_start_seconds=clip_start_seconds,
                             clip_end_seconds=clip_end_seconds,
@@ -730,8 +879,17 @@ if meta:
                             "movement_lines": count_lines,
                             "speed_pairs": speed_pairs,
                         }
+                        update_upload_record(
+                            video_hash,
+                            status="识别完成",
+                            survey_type=TYPE_LABELS[kind],
+                            processed_frames=int(analysis.get("processed_frames", 0)),
+                            vehicle_count=len(analysis.get("events", [])),
+                            processed_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        )
                         analysis_completed = True
                     except Exception as exc:
+                        update_upload_record(video_hash, status="识别失败（请查看页面错误信息）")
                         status.update(label="识别失败", state="error", expanded=True)
                         st.exception(exc)
 
@@ -870,4 +1028,5 @@ with st.expander("指标和识别限制", icon=":material/info:"):
         - 检测模型在通用车辆类别上预训练；不同视角、夜间、遮挡和车型口径仍需用实际视频人工核对。
         """
     )
+
 
